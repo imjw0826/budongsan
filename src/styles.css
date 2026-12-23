@@ -485,6 +485,15 @@ button {
   white-space: nowrap;
 }
 
+.search-result-note {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.05);
+  font-style: normal;
+  font-size: 10px;
+}
+
 .search-control:focus-within {
   box-shadow:
     0 0 0 3.5px rgba(0, 122, 255, 0.25),

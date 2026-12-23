@@ -1,7 +1,7 @@
 // Map screen — split out of App.tsx so it can be lazy-loaded.
 
 import { useCallback, useEffect, useMemo, useState, type CSSProperties } from "react";
-import { booleanPointInPolygon, point } from "@turf/turf";
+import { booleanPointInPolygon, lineString, point, pointToLineDistance } from "@turf/turf";
 import { ChevronLeft, ChevronRight, Mail, Search, X } from "lucide-react";
 import { LeafletMap } from "./map/leaflet/LeafletMap";
 import { mapComplexCollectionToApartments } from "./map/apartmentMapper";
@@ -143,6 +143,27 @@ export function MapPage() {
     return mapComplexCollectionToApartments(complexes, districtCenters);
   }, [districtCenters, complexes]);
 
+  // 좌표가 단지의 자치구 경계 밖에 찍힌 단지(지오코딩 오류)는 지도에 잘못된
+  // 위치로 그리지 않고, 검색 결과에서만 "위치 확인 중"으로 보여 준다.
+  const misplacedIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!boundaries) return ids;
+    const key = (name: string) => name.replace(/\s+/g, "");
+    const byName = new Map(boundaries.districts.map((f) => [key(f.properties.name), f]));
+    for (const c of rankedComplexes) {
+      const district = byName.get(key(c.district));
+      if (!district) continue;
+      const pt = point([c.lng, c.lat]);
+      if (booleanPointInPolygon(pt, district)) continue;
+      // 경계선이 단순화돼 있어 경계에서 150m 안쪽은 같은 구로 본다.
+      const geometry = district.geometry;
+      const rings = geometry.type === "Polygon" ? geometry.coordinates : geometry.coordinates.flat();
+      const metres = Math.min(...rings.map((ring) => pointToLineDistance(pt, lineString(ring), { units: "meters" })));
+      if (metres > 150) ids.add(c.id);
+    }
+    return ids;
+  }, [boundaries, rankedComplexes]);
+
   // 단지별 검색 문서(원문/자모/초성)는 9천여 건을 es-hangul 로 분해하는 비용이
   // 있어 첫 페인트를 막지 않도록 마운트 후 idle 시점에 만든다. 색인이 준비되기
   // 전 짧은 구간에는 원문 부분일치로 대체(아래 fallbackMatch)한다.
@@ -199,6 +220,7 @@ export function MapPage() {
     for (const c of rankedComplexes) {
       if (c.lat < viewport.south || c.lat > viewport.north) continue;
       if (c.lng < viewport.west || c.lng > viewport.east) continue;
+      if (misplacedIds.has(c.id)) continue;
       if (!booleanPointInPolygon(point([c.lng, c.lat]), apartmentRegion)) continue;
       if (hasQuery) {
         const doc = searchIndex?.get(c.id);
@@ -216,7 +238,7 @@ export function MapPage() {
       candidates.push({ ...c, avgPrice: avg });
     }
     return pickDistributedApartments(candidates, viewport, zoom, displayLimit);
-  }, [apartmentRegion, layerVisibility.showApartmentLabels, rankedComplexes, viewport, zoom, queryDoc, searchIndex, fallbackMatch, priceMin, priceMax]);
+  }, [apartmentRegion, layerVisibility.showApartmentLabels, rankedComplexes, misplacedIds, viewport, zoom, queryDoc, searchIndex, fallbackMatch, priceMin, priceMax]);
 
   // 검색창 아래 드롭다운: 지역 선택과 무관하게 전체 단지에서 한글 친화 매칭.
   // 초성("ㄱㅎㄱ")·미완성 글자("경희궁자")·오타("레미안"→래미안) 모두 잡고
@@ -339,6 +361,11 @@ export function MapPage() {
                     <strong>{c.name}</strong>
                     <span>
                       {c.district} {c.neighborhood}
+                      {misplacedIds.has(c.id) ? (
+                        <em className="search-result-note" title="저장된 좌표가 이 구 밖에 있어 지도에는 표시하지 않습니다">
+                          위치 확인 중
+                        </em>
+                      ) : null}
                     </span>
                   </button>
                 </li>

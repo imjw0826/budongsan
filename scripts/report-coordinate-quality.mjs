@@ -1,72 +1,35 @@
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import path from "node:path";
-import * as turf from "@turf/turf";
-import { db, migrate } from "../server/db.mjs";
+import { coordinateIssue, loadSeoulRegions } from "./lib/seoul-regions.mjs";
 
-migrate();
+// 기본은 데이터베이스를 검사합니다. DB가 없을 때는 빌드된 지도 파일을 검사할 수 있습니다:
+//   node scripts/report-coordinate-quality.mjs --geojson=public/boundaries/seoul-complexes.geojson
+const arg = (name) => process.argv.find((a) => a.startsWith(`--${name}=`))?.split("=").slice(1).join("=");
+const geojsonPath = arg("geojson");
+const reportPath = path.resolve(arg("out") ?? "docs/data-quality-report.md");
+const maxRows = Number(arg("limit") ?? 200);
+const regions = await loadSeoulRegions();
 
-const boundariesDir = path.resolve("public/boundaries");
-const reportPath = path.resolve("docs/data-quality-report.md");
-const maxRows = Number(process.argv.find((arg) => arg.startsWith("--limit="))?.split("=")[1] ?? 200);
-
-function featureBbox(feature) {
-  const [minLng, minLat, maxLng, maxLat] = turf.bbox(feature);
-  return { minLng, minLat, maxLng, maxLat };
-}
-
-function normalize(value) {
-  return String(value ?? "").replace(/\s+/g, "");
-}
-
-function dongFamilyName(value) {
-  return normalize(value).replace(/\d+동$/, "동");
-}
-
-function findRegionAt(lat, lng, entries) {
-  const point = turf.point([lng, lat]);
-  for (const entry of entries) {
-    if (
-      lng < entry.bbox.minLng ||
-      lng > entry.bbox.maxLng ||
-      lat < entry.bbox.minLat ||
-      lat > entry.bbox.maxLat
-    ) {
-      continue;
-    }
-    if (turf.booleanPointInPolygon(point, entry.feature)) return entry;
+async function loadRows() {
+  if (geojsonPath) {
+    const data = JSON.parse(await readFile(path.resolve(geojsonPath), "utf8"));
+    return data.features
+      .filter((f) => f.geometry?.type === "Point")
+      .map((f) => ({
+        id: f.properties.id,
+        name: f.properties.name,
+        district: f.properties.district,
+        neighborhood: f.properties.neighborhood,
+        lat: f.geometry.coordinates[1],
+        lng: f.geometry.coordinates[0],
+        geocodeSource: f.properties.locationSource ?? null,
+      }))
+      .sort((a, b) => `${a.district}${a.neighborhood}${a.name}`.localeCompare(`${b.district}${b.neighborhood}${b.name}`, "ko"));
   }
-  return null;
-}
+  const { db, migrate } = await import("../server/db.mjs");
+  migrate();
+  return db
 
-function issueType(row, districtAt, dongAt) {
-  if (!districtAt) return "outside-seoul";
-  if (normalize(row.district) !== normalize(districtAt.name)) return "district-mismatch";
-  if (!dongAt) return "dong-missing";
-  if (dongFamilyName(row.neighborhood) !== dongFamilyName(dongAt.name)) return "dong-mismatch";
-  return null;
-}
-
-const [siggGeo, dongGeo] = await Promise.all([
-  readFile(path.join(boundariesDir, "seoul-sigg.geojson"), "utf8").then(JSON.parse),
-  readFile(path.join(boundariesDir, "seoul-dong.geojson"), "utf8").then(JSON.parse),
-]);
-
-const districts = siggGeo.features.map((feature) => ({
-  id: String(feature.properties.id),
-  name: feature.properties.name,
-  feature,
-  bbox: featureBbox(feature),
-}));
-
-const dongs = dongGeo.features.map((feature) => ({
-  id: String(feature.properties.id),
-  name: feature.properties.name,
-  district: feature.properties.district,
-  feature,
-  bbox: featureBbox(feature),
-}));
-
-const rows = db
   .prepare(
     `
       SELECT id, name, district, neighborhood, address, lat, lng, geocode_source AS geocodeSource
@@ -76,14 +39,15 @@ const rows = db
     `,
   )
   .all();
+}
+
+const rows = await loadRows();
 
 const issues = [];
 const counts = new Map();
 
 for (const row of rows) {
-  const districtAt = findRegionAt(row.lat, row.lng, districts);
-  const dongAt = findRegionAt(row.lat, row.lng, dongs);
-  const type = issueType(row, districtAt, dongAt);
+  const { issue: type, districtAt, dongAt } = coordinateIssue(regions, row);
   if (!type) continue;
   counts.set(type, (counts.get(type) ?? 0) + 1);
   issues.push({
@@ -93,6 +57,10 @@ for (const row of rows) {
     coordinateDong: dongAt?.name ?? "-",
   });
 }
+
+// 구가 다르거나 서울 밖인 심각한 문제를 먼저 보여 줍니다.
+const severity = { "outside-seoul": 0, "district-mismatch": 1, "dong-missing": 2, "dong-mismatch": 3 };
+issues.sort((a, b) => severity[a.issue] - severity[b.issue]);
 
 const issueLines = issues.slice(0, maxRows).map((row) =>
   [
@@ -109,6 +77,7 @@ const issueLines = issues.slice(0, maxRows).map((row) =>
 const markdown = `# Apartment Coordinate Data Quality Report
 
 Generated: ${new Date().toISOString()}
+Source: ${geojsonPath ? path.relative(process.cwd(), path.resolve(geojsonPath)) : "SQLite database (apartment_complexes)"}
 
 This report compares each apartment complex's declared database region against the administrative district/dong that contains its stored latitude/longitude. Legal-dong to administrative-dong family differences, such as 개포동 to 개포4동, are treated as compatible.
 

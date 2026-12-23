@@ -35,9 +35,16 @@ npm run dev        # API(8000) + 웹(5173) 동시 실행
 ```bash
 npm run import:vworld -- --shp --csv   # 위치와 호별 가격 적재
 npm run build:complexes                # 지도용 단지 데이터 생성
+npm run report:coordinate-quality      # 좌표가 신고된 구·동과 맞는지 검사 (docs/data-quality-report.md)
 npm run deploy                         # GitHub Pages 재배포
 ```
 
+좌표가 다른 구에 찍힌 단지는 `VITE_VWORLD_API_KEY`를 넣고 `npm run geocode:apartments -- --recheck`로 다시 찾습니다. 지오코더는 신고된 자치구 안(경계 150m 오차 허용)에 있는 후보만 받아들입니다. 다시 찾지 못한 단지는 지도에 잘못된 위치로 그리지 않고, 검색 결과에 "위치 확인 중"으로 표시합니다. DB 없이 지도 파일만 검사하려면 `node scripts/report-coordinate-quality.mjs --geojson=public/boundaries/seoul-complexes.geojson`을 실행합니다.
+
 ## 4. 최근 업데이트
+
+2026-12-23
+
+- 단지 좌표가 신고된 자치구에서 150m 넘게 벗어난 99곳(구가 다른 89곳, 서울 밖 10곳)을 지도에서 빼고 검색 결과에 "위치 확인 중"으로 표시합니다. 지오코딩 스크립트는 다른 구의 같은 이름 단지를 고르지 않도록 고쳤고, `--recheck`로 이 단지들만 다시 찾을 수 있습니다.
 
 2026-09-29

@@ -2,6 +2,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { db, migrate } from "../server/db.mjs";
+import { insideDeclaredDistrict, loadSeoulRegions } from "./lib/seoul-regions.mjs";
 
 migrate();
 
@@ -21,6 +22,11 @@ for (const statement of [
     if (!String(error.message).includes("duplicate column name")) throw error;
   }
 }
+
+// --recheck: 이미 좌표가 있어도 신고된 자치구 밖에 찍힌 단지만 다시 찾습니다.
+const recheck = process.argv.includes("--recheck");
+const regions = await loadSeoulRegions();
+const inDistrict = (complex, lat, lng) => insideDeclaredDistrict(regions, lat, lng, complex.district);
 
 const limitArg = process.argv.find((arg) => arg.startsWith("--limit="));
 const limit = limitArg ? Number(limitArg.split("=")[1]) : 0;
@@ -53,22 +59,37 @@ async function searchComplex(complex) {
   const json = await response.json();
   const items = json?.response?.result?.items ?? [];
   if (items.length === 0) return null;
-  return items
-    .map((item) => ({ item, score: scoreItem(item, complex) }))
-    .sort((a, b) => b.score - a.score)[0];
+  // 이름이 같아도 다른 구의 단지를 고르면 안 되므로(래미안삼성1차가 성수동에 찍히던 문제),
+  // 좌표가 신고된 자치구 안에 있는 후보만 씁니다.
+  return (
+    items
+      .filter((item) => inDistrict(complex, Number(item.point?.y), Number(item.point?.x)))
+      .map((item) => ({ item, score: scoreItem(item, complex) }))
+      .sort((a, b) => b.score - a.score)[0] ?? null
+  );
 }
 
-const rows = db
-  .prepare(
-    `
+const rows = recheck
+  ? db
+      .prepare(
+        `SELECT id, name, district, neighborhood, address, lat, lng, geocode_source
+         FROM apartment_complexes ORDER BY district, neighborhood, name`,
+      )
+      .all()
+      .filter((row) => !(row.lat > 0 && row.lng > 0 && inDistrict(row, row.lat, row.lng)))
+      .slice(0, limit > 0 ? limit : undefined)
+  : db
+      .prepare(
+        `
     SELECT id, name, district, neighborhood, address, lat, lng, geocode_source
     FROM apartment_complexes
     WHERE geocode_source IS NULL OR geocode_source != 'vworld-place'
     ORDER BY district, neighborhood, name
     ${limit > 0 ? "LIMIT @limit" : ""}
   `,
-  )
-  .all(limit > 0 ? { limit } : {});
+      )
+      .all(limit > 0 ? { limit } : {});
+if (recheck) console.log(`자치구 밖에 찍힌 단지 ${rows.length}곳을 다시 찾습니다.`);
 
 const update = db.prepare(`
   UPDATE apartment_complexes
@@ -84,6 +105,9 @@ let updated = 0;
 let missed = 0;
 
 for (const [index, complex] of rows.entries()) {
+  // 예전 캐시에 다른 구 좌표가 남아 있으면 버리고 다시 찾습니다.
+  const stale = cache[complex.id]?.ok && !inDistrict(complex, cache[complex.id].lat, cache[complex.id].lng);
+  if (stale || (recheck && cache[complex.id] && !cache[complex.id].ok)) delete cache[complex.id];
   if (cache[complex.id]) {
     const cached = cache[complex.id];
     if (cached.ok) {
